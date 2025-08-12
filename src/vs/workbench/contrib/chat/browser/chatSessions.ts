@@ -5,8 +5,10 @@
 
 import './media/chatSessions.css';
 import * as nls from '../../../../nls.js';
+import { localize } from '../../../../nls.js';
+import { Severity } from '../../../../platform/notification/common/notification.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
-import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
+import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
@@ -35,6 +37,12 @@ import { ResourceLabels, IResourceLabel } from '../../../browser/labels.js';
 import { ActionBar } from '../../../../base/browser/ui/actionbar/actionbar.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { append, $, getActiveWindow, clearNode } from '../../../../base/browser/dom.js';
+import { InputBox, MessageType } from '../../../../base/browser/ui/inputbox/inputBox.js';
+import { defaultInputBoxStyles } from '../../../../platform/theme/browser/defaultStyles.js';
+import { IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
+import { createSingleCallFunction } from '../../../../base/common/functional.js';
+import { KeyCode } from '../../../../base/common/keyCodes.js';
+import { IKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IEditorGroupsService, IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
 import { GroupModelChangeKind } from '../../../common/editor.js';
@@ -53,7 +61,7 @@ import { ThemeIcon } from '../../../../base/common/themables.js';
 import { IChatEditorOptions } from './chatEditor.js';
 import { ChatSessionUri } from '../common/chatUri.js';
 import { coalesce } from '../../../../base/common/arrays.js';
-import { IChatSessionContext } from './actions/chatSessionActions.js';
+import { IChatSessionContext, chatSessionRenameService, IChatSessionEditableData } from './actions/chatSessionActions.js';
 
 export const VIEWLET_ID = 'workbench.view.chat.sessions';
 
@@ -558,6 +566,7 @@ class SessionsRenderer extends Disposable implements ITreeRenderer<IChatSessionI
 		private readonly labels: ResourceLabels,
 		@IThemeService private readonly themeService: IThemeService,
 		@ILogService private readonly logService: ILogService,
+		@IContextViewService private readonly contextViewService: IContextViewService,
 	) {
 		super();
 
@@ -627,7 +636,34 @@ class SessionsRenderer extends Disposable implements ITreeRenderer<IChatSessionI
 
 	renderElement(element: ITreeNode<IChatSessionItem, FuzzyScore>, index: number, templateData: ISessionTemplateData): void {
 		const session = element.element;
+		templateData.currentContext = session;
 
+		// Check if this session is being edited inline
+		const localSession = session as ILocalChatSessionItem;
+		let actualSessionId: string | undefined;
+
+		if (localSession.sessionType === 'editor' && localSession.editor instanceof ChatEditorInput) {
+			actualSessionId = localSession.editor.sessionId;
+		} else if (localSession.sessionType === 'widget' && localSession.widget) {
+			actualSessionId = localSession.widget.viewModel?.model.sessionId;
+		}
+
+		const editableData = actualSessionId ? chatSessionRenameService.getEditableData(actualSessionId) : undefined;
+
+		// File Label
+		if (!editableData) {
+			templateData.resourceLabel.element.style.display = 'flex';
+			this.renderNormalLabel(session, element, templateData);
+		} else {
+			// Input Box for inline editing
+			templateData.resourceLabel.element.style.display = 'none';
+			this.renderInputBox(templateData.container, session, editableData, actualSessionId!);
+		}
+	}
+
+	private renderNormalLabel(session: IChatSessionItem, element: ITreeNode<IChatSessionItem, FuzzyScore>, templateData: ISessionTemplateData): void {
+
+	private renderNormalLabel(session: IChatSessionItem, element: ITreeNode<IChatSessionItem, FuzzyScore>, templateData: ISessionTemplateData): void {
 		// Handle different icon types
 		let iconResource: URI | undefined;
 		let iconTheme: ThemeIcon | undefined;
@@ -664,6 +700,118 @@ class SessionsRenderer extends Disposable implements ITreeRenderer<IChatSessionI
 		});
 	}
 
+	private renderInputBox(container: HTMLElement, session: IChatSessionItem, editableData: IChatSessionEditableData, sessionId: string): void {
+		// Create a temporary label to get the icon setup
+		const tempLabel = this.labels.create(container);
+		
+		// Handle different icon types for the temp label (same logic as normal rendering)
+		let iconResource: URI | undefined;
+		let iconTheme: ThemeIcon | undefined;
+		let iconUri: URI | undefined;
+
+		if (session.iconPath) {
+			if (session.iconPath instanceof URI) {
+				if (session.iconPath.scheme === 'data') {
+					iconUri = session.iconPath;
+				} else {
+					iconResource = session.iconPath;
+				}
+			} else if (ThemeIcon.isThemeIcon(session.iconPath)) {
+				iconTheme = session.iconPath;
+			} else {
+				iconResource = session.iconPath.light;
+			}
+		}
+
+		const value = editableData.startingValue || session.label;
+		tempLabel.setResource({
+			name: value,
+			resource: iconResource
+		}, {
+			fileKind: undefined,
+			icon: iconTheme || iconUri
+		});
+
+		// Hide the text part of the label
+		(tempLabel.element.firstElementChild as HTMLElement).style.display = 'none';
+
+		// Create input box
+		const inputBox = new InputBox(tempLabel.element, this.contextViewService, {
+			validationOptions: {
+				validation: (value) => {
+					const message = editableData.validationMessage(value);
+					if (!message || message.severity !== Severity.Error) {
+						return null;
+					}
+					return {
+						content: message.content,
+						formatContent: true,
+						type: MessageType.ERROR
+					};
+				}
+			},
+			ariaLabel: localize('chatSessionInputAriaLabel', "Type chat session name. Press Enter to confirm or Escape to cancel."),
+			inputBoxStyles: defaultInputBoxStyles,
+		});
+
+		inputBox.value = value;
+		inputBox.focus();
+		inputBox.select(); // Select all text
+
+		const done = createSingleCallFunction(async (success: boolean, finishEditing: boolean) => {
+			tempLabel.element.style.display = 'none';
+			const inputValue = inputBox.value;
+			// Dispose listeners and input box
+			inputBox.dispose();
+			tempLabel.element.remove();
+			tempLabel.dispose();
+			if (finishEditing) {
+				await editableData.onFinish(inputValue, success);
+			}
+		});
+
+		const showInputBoxNotification = () => {
+			if (inputBox.isInputValid()) {
+				const message = editableData.validationMessage(inputBox.value);
+				if (message) {
+					inputBox.showMessage({
+						content: message.content,
+						formatContent: true,
+						type: message.severity === Severity.Info ? MessageType.INFO : message.severity === Severity.Warning ? MessageType.WARNING : MessageType.ERROR
+					});
+				} else {
+					inputBox.hideMessage();
+				}
+			}
+		};
+		showInputBoxNotification();
+
+		// Handle key events
+		inputBox.inputElement.addEventListener('keydown', (e: any) => {
+			if (e.keyCode === KeyCode.Enter) {
+				if (!inputBox.validate()) {
+					done(true, true);
+				}
+			} else if (e.keyCode === KeyCode.Escape) {
+				done(false, true);
+			}
+		});
+
+		inputBox.inputElement.addEventListener('keyup', () => {
+			showInputBoxNotification();
+		});
+
+		inputBox.inputElement.addEventListener('blur', () => {
+			// Complete editing on blur
+			setTimeout(() => {
+				const doc = inputBox.inputElement.ownerDocument;
+				if (!doc.hasFocus() || !doc.activeElement?.contains || !doc.activeElement.contains(inputBox.inputElement)) {
+					done(true, true);
+				}
+			}, 100);
+		});
+	}
+
 	disposeTemplate(templateData: ISessionTemplateData): void {
 		templateData.resourceLabel.dispose();
 		templateData.actionBar.dispose();
@@ -695,6 +843,7 @@ class SessionsViewPane extends ViewPane {
 		@ILogService private readonly logService: ILogService,
 		@IProgressService private readonly progressService: IProgressService,
 		@IChatSessionsService private readonly chatSessionsService: IChatSessionsService,
+		@IContextViewService private readonly contextViewService: IContextViewService,
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
 
@@ -868,7 +1017,7 @@ class SessionsViewPane extends ViewPane {
 		this.dataSource = new SessionsDataSource(this.provider);
 
 		const delegate = new SessionsDelegate();
-		const renderer = new SessionsRenderer(this.labels, this.themeService, this.logService);
+		const renderer = new SessionsRenderer(this.labels, this.themeService, this.logService, this.contextViewService);
 		this._register(renderer);
 
 		this.tree = this.instantiationService.createInstance(
