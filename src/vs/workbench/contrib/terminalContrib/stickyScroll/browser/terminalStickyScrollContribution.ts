@@ -31,6 +31,7 @@ export class TerminalStickyScrollContribution extends Disposable implements ITer
 
 	private readonly _enableListeners = this._register(new MutableDisposable());
 	private readonly _disableListeners = this._register(new MutableDisposable());
+	private readonly _richCommandDetectionListeners = this._register(new MutableDisposable());
 
 	constructor(
 		private readonly _ctx: ITerminalContributionContext,
@@ -96,25 +97,33 @@ export class TerminalStickyScrollContribution extends Disposable implements ITer
 	private _tryEnable(): void {
 		if (this._shouldBeEnabled()) {
 			const xtermCtorEventually = TerminalInstance.getXtermConstructor(this._keybindingService, this._contextKeyService);
+			const capability = this._ctx.instance.capabilities.get(TerminalCapability.CommandDetection)!;
 			this._overlay.value = this._instantiationService.createInstance(
 				TerminalStickyScrollOverlay,
 				this._ctx.instance,
 				this._xterm!,
 				this._instantiationService.createInstance(TerminalInstanceColorProvider, this._ctx.instance.targetRef),
-				this._ctx.instance.capabilities.get(TerminalCapability.CommandDetection)!,
+				capability,
 				xtermCtorEventually
 			);
+
+			if (!this._richCommandDetectionListeners.value) {
+				this._richCommandDetectionListeners.value = capability!.onSetRichCommandDetection(() => {
+					this._refreshState();
+				});
+			}
 		}
 	}
 
 	private _tryDisable(): void {
 		if (!this._shouldBeEnabled()) {
 			this._overlay.clear();
+			this._richCommandDetectionListeners.clear();
 		}
 	}
 
 	private _shouldBeEnabled(): boolean {
 		const capability = this._ctx.instance.capabilities.get(TerminalCapability.CommandDetection);
-		return !!(this._configurationService.getValue(TerminalStickyScrollSettingId.Enabled) && capability && this._xterm?.raw?.element);
+		return !!(this._configurationService.getValue(TerminalStickyScrollSettingId.Enabled) && capability && capability.hasRichCommandDetection && this._xterm?.raw?.element);
 	}
 }
