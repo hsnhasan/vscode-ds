@@ -14,41 +14,33 @@ import { IChatService } from '../../../chat/common/chatService.js';
 import { ChatMessageRole, ILanguageModelsService } from '../../../chat/common/languageModels.js';
 import { IToolInvocationContext } from '../../../chat/common/languageModelToolsService.js';
 import type { Terminal as RawXtermTerminal, IMarker as IXtermMarker } from '@xterm/xterm';
-import { Task } from '../../../tasks/common/taskService.js';
-import { IMarker, IMarkerService } from '../../../../../platform/markers/common/markers.js';
-import { ProblemMatcher, ProblemMatcherRegistry } from '../../../tasks/common/problemMatcher.js';
+import { IMarkerService } from '../../../../../platform/markers/common/markers.js';
+import { ProblemMatcher } from '../../../tasks/common/problemMatcher.js';
 import { Range } from '../../../../../editor/common/core/range.js';
 import { ILinkLocation } from './taskHelpers.js';
-
-export const enum PollingConsts {
-	MinNoDataEvents = 2, // Minimum number of no data checks before considering the terminal idle
-	MinPollingDuration = 500,
-	FirstPollingMaxDuration = 20000, // 20 seconds
-	ExtendedPollingMaxDuration = 120000, // 2 minutes
-	MaxPollingIntervalDuration = 2000, // 2 seconds
-}
-
+import { IRacePollingOrPromptResult, IPollingResult, IExecution, PollingConsts } from './bufferOutputPollingTypes.js';
+import { detectConfirmationPromptWithLLM, handleConfirmationPrompt } from './tools/confirmationPrompt.js';
+import { getProblemsForTasks } from './tools/task/taskUtils.js';
 
 /**
  * Waits for either polling to complete (terminal idle or timeout) or for the user to respond to a prompt.
  * If polling completes first, the prompt is removed. If the prompt completes first and is accepted, polling continues.
  */
 export async function racePollingOrPrompt(
-	pollFn: () => Promise<{ terminalExecutionIdleBeforeTimeout: boolean; output: string; pollDurationMs?: number; modelOutputEvalResponse?: string }>,
+	pollFn: () => Promise<IRacePollingOrPromptResult>,
 	promptFn: () => { promise: Promise<boolean>; part?: Pick<ChatElicitationRequestPart, 'hide' | 'onDidRequestHide'> },
-	originalResult: { terminalExecutionIdleBeforeTimeout: boolean; output: string; resources?: ILinkLocation[]; pollDurationMs?: number; modelOutputEvalResponse?: string },
+	originalResult: IPollingResult,
 	token: CancellationToken,
 	languageModelsService: ILanguageModelsService,
 	markerService: IMarkerService,
-	execution: { getOutput: () => string; isActive?: () => Promise<boolean>; task?: Task; beginsPattern?: string; endsPattern?: string; dependencyTasks?: Task[] }
-): Promise<{ terminalExecutionIdleBeforeTimeout: boolean; output: string; pollDurationMs?: number; modelOutputEvalResponse?: string }> {
+	execution: IExecution
+): Promise<IRacePollingOrPromptResult> {
 	const pollPromise = pollFn();
 	const { promise: promptPromise, part } = promptFn();
 	let promptResolved = false;
 
 	const pollPromiseWrapped = pollPromise.then(async result => {
 		if (!promptResolved && part) {
-			// The terminal polling is finished, no need to show the prompt
 			part.hide();
 		}
 		return { type: 'poll', result };
@@ -63,17 +55,15 @@ export async function racePollingOrPrompt(
 		promptPromiseWrapped
 	]);
 	if (raceResult.type === 'poll') {
-		return raceResult.result as { terminalExecutionIdleBeforeTimeout: boolean; output: string; pollDurationMs?: number; modelOutputEvalResponse?: string };
+		return raceResult.result as IRacePollingOrPromptResult;
 	} else if (raceResult.type === 'prompt') {
 		const promptResult = raceResult.result as boolean;
 		if (promptResult) {
-			// User accepted, poll again (extended)
 			return await pollForOutputAndIdle(execution, true, token, languageModelsService, markerService);
 		} else {
-			return originalResult; // User rejected, return the original result
+			return originalResult;
 		}
 	}
-	// If prompt was rejected or something else, return the result of the first poll
 	return await pollFn();
 }
 
@@ -100,13 +90,13 @@ export function getOutput(terminal?: Pick<RawXtermTerminal, 'buffer'>, startMark
 }
 
 export async function pollForOutputAndIdle(
-	execution: { getOutput: () => string; isActive?: () => Promise<boolean>; task?: Pick<Task, 'configurationProperties'>; dependencyTasks?: Task[] },
+	execution: IExecution,
 	extendedPolling: boolean,
 	token: CancellationToken,
 	languageModelsService: Pick<ILanguageModelsService, 'selectLanguageModels' | 'sendChatRequest'>,
 	markerService: Pick<IMarkerService, 'read'>,
 	knownMatchers?: ProblemMatcher[]
-): Promise<{ terminalExecutionIdleBeforeTimeout: boolean; output: string; resources?: ILinkLocation[]; pollDurationMs?: number; modelOutputEvalResponse?: string }> {
+): Promise<IPollingResult> {
 	const maxWaitMs = extendedPolling ? PollingConsts.ExtendedPollingMaxDuration : PollingConsts.FirstPollingMaxDuration;
 	const maxInterval = PollingConsts.MaxPollingIntervalDuration;
 	let currentInterval = PollingConsts.MinPollingDuration;
@@ -186,7 +176,18 @@ export async function pollForOutputAndIdle(
 			}
 		}
 		const modelOutputEvalResponse = await assessOutputForErrors(buffer, token, languageModelsService);
+		const confirmationPrompt = await detectConfirmationPromptWithLLM(buffer, token, languageModelsService);
+		const handled = await handleConfirmationPrompt(confirmationPrompt, execution, token, languageModelsService, markerService, knownMatchers);
+		if (handled) {
+			return handled;
+		}
 		return { modelOutputEvalResponse, terminalExecutionIdleBeforeTimeout, output: buffer, pollDurationMs: Date.now() - pollStartTime + (extendedPolling ? PollingConsts.FirstPollingMaxDuration : 0) };
+	}
+
+	const confirmationPrompt = await detectConfirmationPromptWithLLM(buffer, token, languageModelsService);
+	const handled = await handleConfirmationPrompt(confirmationPrompt, execution, token, languageModelsService, markerService, knownMatchers);
+	if (handled) {
+		return handled;
 	}
 	return { terminalExecutionIdleBeforeTimeout: false, output: buffer, pollDurationMs: Date.now() - pollStartTime + (extendedPolling ? PollingConsts.FirstPollingMaxDuration : 0) };
 }
@@ -232,7 +233,7 @@ export async function assessOutputForErrors(buffer: string, token: CancellationT
 		return 'No models available';
 	}
 
-	const response = await languageModelsService.sendChatRequest(models[0], new ExtensionIdentifier('Github.copilot-chat'), [{ role: ChatMessageRole.Assistant, content: [{ type: 'text', value: `Evaluate this terminal output to determine if there were errors or if the command ran successfully: ${buffer}.` }] }], {}, token);
+	const response = await languageModelsService.sendChatRequest(models[0], new ExtensionIdentifier('github.copilot-chat'), [{ role: ChatMessageRole.Assistant, content: [{ type: 'text', value: `Evaluate this terminal output to determine if there were errors or if the command ran successfully: ${buffer}.` }] }], {}, token);
 
 	let responseText = '';
 
@@ -257,37 +258,3 @@ export async function assessOutputForErrors(buffer: string, token: CancellationT
 		return 'Error occurred ' + err;
 	}
 }
-
-export function getProblemsForTasks(task: Pick<Task, 'configurationProperties'>, markerService: Pick<IMarkerService, 'read'>, dependencyTasks?: Task[], knownMatchers?: ProblemMatcher[]): Map<string, IMarker[]> | undefined {
-	const problemsMap = new Map<string, IMarker[]>();
-	let hadDefinedMatcher = false;
-
-	const collectProblems = (t: Pick<Task, 'configurationProperties'>) => {
-		const matchers = Array.isArray(t.configurationProperties.problemMatchers)
-			? t.configurationProperties.problemMatchers
-			: (t.configurationProperties.problemMatchers ? [t.configurationProperties.problemMatchers] : []);
-		for (const matcherRef of matchers) {
-			const matcher = typeof matcherRef === 'string'
-				? ProblemMatcherRegistry.get(matcherRef) ?? knownMatchers?.find(m => m.owner === matcherRef)
-				: matcherRef;
-			if (matcher?.owner) {
-				const markers = markerService.read({ owner: matcher.owner });
-				hadDefinedMatcher = true;
-				if (markers.length) {
-					problemsMap.set(matcher.owner, markers);
-				}
-			}
-		}
-	};
-
-	collectProblems(task);
-
-	if (problemsMap.size === 0 && dependencyTasks) {
-		for (const depTask of dependencyTasks) {
-			collectProblems(depTask);
-		}
-	}
-
-	return hadDefinedMatcher ? problemsMap : undefined;
-}
-
