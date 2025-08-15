@@ -1452,8 +1452,7 @@ export class CommandCenter {
 		return await commands.executeCommand<void>('vscode.open', HEAD, opts, title);
 	}
 
-	@command('git.openChange')
-	async openChange(arg?: Resource | Uri, ...resourceStates: SourceControlResourceState[]): Promise<void> {
+	private collectResources(arg?: Resource | Uri, resourceStates: SourceControlResourceState[] = []): Resource[] | undefined {
 		let resources: Resource[] | undefined = undefined;
 
 		if (arg instanceof Uri) {
@@ -1475,12 +1474,32 @@ export class CommandCenter {
 			}
 		}
 
+		return resources;
+	}
+
+	@command('git.openChange')
+	async openChange(arg?: Resource | Uri, ...resourceStates: SourceControlResourceState[]): Promise<void> {
+		const resources = this.collectResources(arg, resourceStates);
+
 		if (!resources) {
 			return;
 		}
 
 		for (const resource of resources) {
 			await resource.openChange();
+		}
+	}
+
+	@command('git.compareWithWorkspace')
+	async compareWithWorkspace(arg?: Resource | Uri, ...resourceStates: SourceControlResourceState[]): Promise<void> {
+		const resources = this.collectResources(arg, resourceStates);
+
+		if (!resources) {
+			return;
+		}
+
+		for (const resource of resources) {
+			await resource.compareWithWorkspace();
 		}
 	}
 
@@ -2020,6 +2039,82 @@ export class CommandCenter {
 		await modifiedDocument.save();
 
 		textEditor.revealRange(visibleRangesBeforeRevert[0]);
+	}
+
+	@command('git.applyToWorkspace')
+	async applyToWorkspace(...resourceStates: SourceControlResourceState[]): Promise<void> {
+		resourceStates = resourceStates.filter(s => !!s);
+
+		if (resourceStates.length === 0 || (resourceStates[0] && !(resourceStates[0].resourceUri instanceof Uri))) {
+			const resource = this.getSCMResource();
+
+			if (!resource) {
+				return;
+			}
+
+			resourceStates = [resource];
+		}
+
+		const scmResources = resourceStates
+			.filter(s => s instanceof Resource && s.resourceGroupType === ResourceGroupType.WorkingTree) as Resource[];
+
+		if (!scmResources.length) {
+			return;
+		}
+
+		for (const resource of scmResources) {
+			await this._applyToWorkspace(resource);
+		}
+	}
+
+	private async _applyToWorkspace(resource: Resource): Promise<void> {
+		const repository = this.model.getRepository(resource.resourceUri);
+
+		if (!repository) {
+			return;
+		}
+
+		// Not a worktree
+		if (!repository.dotGit.commonPath) {
+			return;
+		}
+
+		const parentRepoRoot = path.dirname(repository.dotGit.commonPath);
+		const relPath = path.relative(repository.root, resource.resourceUri.fsPath);
+		const parentFileUri = Uri.file(path.join(parentRepoRoot, relPath));
+
+		// Copy changes from worktree to current workspace
+		if (resource.type === Status.DELETED || resource.type === Status.INDEX_DELETED) {
+			try {
+				await workspace.fs.delete(parentFileUri, { recursive: false, useTrash: false });
+			} catch {
+				// File does not exist, ignore
+			}
+		} else {
+			const parentDir = path.dirname(parentFileUri.fsPath);
+			await workspace.fs.createDirectory(Uri.file(parentDir));
+			const data = await workspace.fs.readFile(resource.resourceUri);
+			await workspace.fs.writeFile(parentFileUri, data);
+		}
+	}
+
+	@command('git.applyAllToWorkspace', { repository: true })
+	async applyAllToWorkspace(repository: Repository): Promise<void> {
+		// Not a worktree
+		if (!repository.dotGit.commonPath) {
+			return;
+		}
+
+		const resources = repository.workingTreeGroup.resourceStates
+			.filter(s => s instanceof Resource) as Resource[];
+
+		if (resources.length === 0) {
+			return;
+		}
+
+		for (const resource of resources) {
+			await this._applyToWorkspace(resource);
+		}
 	}
 
 	@command('git.unstage')
